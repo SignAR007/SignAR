@@ -1,4 +1,4 @@
-/* Shared holistic feature and tensor contract for SignAR collection and inference. */
+/* Shared feature and tensor contracts for SignAR collection and inference. */
 (() => {
   "use strict";
 
@@ -61,17 +61,11 @@
         "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs",
         "https://unpkg.com/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs",
       ]),
-      holisticModel:
-        "https://storage.googleapis.com/mediapipe-models/holistic_landmarker/holistic_landmarker/float16/1/holistic_landmarker.task",
       handModel:
         "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
       handWasm: Object.freeze([
         "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm",
         "https://unpkg.com/@mediapipe/tasks-vision@0.10.21/wasm",
-      ]),
-      faceDetection: Object.freeze([
-        "https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229",
-        "https://unpkg.com/@mediapipe/face_detection@0.4.1646425229",
       ]),
       tensorflow: Object.freeze([
         "https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
@@ -89,24 +83,14 @@
     camera: Object.freeze({ width: 960, height: 540, frameRateIdeal: 30, frameRateMax: 60 }),
     tracking: Object.freeze({
       mode: "video",
-      dimensions: Object.freeze([480, 640, 720]),
+      dimensions: Object.freeze([360, 480, 640, 720]),
       initialDimension: 640,
-      personCheckDimension: 320,
-      personCheckIntervalMs: 1000,
       handOptions: Object.freeze({
         numHands: 2,
         minHandDetectionConfidence: 0.5,
         minHandPresenceConfidence: 0.5,
         minTrackingConfidence: 0.5,
       }),
-      holisticOptions: Object.freeze({
-        minFaceDetectionConfidence: 0.5,
-        minFacePresenceConfidence: 0.5,
-        minPoseDetectionConfidence: 0.5,
-        minPosePresenceConfidence: 0.5,
-        minHandLandmarksConfidence: 0.5,
-      }),
-      faceDetectionOptions: Object.freeze({ model: "short", minDetectionConfidence: 0.6 }),
       adaptation: Object.freeze({
         slowFrameMs: 50, slowFrames: 3, fastFrameMs: 34, fastFrames: 40,
         intervalSlowMs: 48, intervalMediumMs: 40, fpsSlow: 24, fpsMedium: 30, fpsFast: 30,
@@ -156,11 +140,39 @@
   function getSchema(version = FEATURE_VERSION) {
     return SCHEMAS[String(version || "")] || null;
   }
-  function cameraConstraints(facingMode, exactFacing = true) {
-    const video = {
-      width: { ideal: CONFIG.camera.width }, height: { ideal: CONFIG.camera.height },
-      frameRate: { ideal: CONFIG.camera.frameRateIdeal, max: CONFIG.camera.frameRateMax },
-    };
+  function getDeviceProfile() {
+    const userAgent = navigator.userAgent || "";
+    const touchPoints = Number(navigator.maxTouchPoints) || 0;
+    const mobileAgent =
+      navigator.userAgentData?.mobile ||
+      /Android|iPhone|iPad|iPod|Mobile/i.test(userAgent);
+    const constrainedSmallScreen =
+      window.innerWidth <= 760 &&
+      (touchPoints > 0 || Number(navigator.hardwareConcurrency) <= 4);
+    const mobile = !!(mobileAgent || constrainedSmallScreen);
+    const memory = Number(navigator.deviceMemory);
+    const cores = Number(navigator.hardwareConcurrency);
+    const lowPower =
+      mobile &&
+      ((Number.isFinite(memory) && memory > 0 && memory <= 4) ||
+        (Number.isFinite(cores) && cores > 0 && cores <= 4));
+    return Object.freeze({ mobile, lowPower });
+  }
+  function cameraConstraints(facingMode, exactFacing = true, profile = getDeviceProfile()) {
+    const video = profile.mobile
+      ? {
+          width: { ideal: 640, max: 640 },
+          height: { ideal: 480, max: 480 },
+          frameRate: { ideal: profile.lowPower ? 20 : 24, max: 30 },
+        }
+      : {
+          width: { ideal: CONFIG.camera.width },
+          height: { ideal: CONFIG.camera.height },
+          frameRate: {
+            ideal: CONFIG.camera.frameRateIdeal,
+            max: CONFIG.camera.frameRateMax,
+          },
+        };
     if (facingMode) video.facingMode = exactFacing ? { exact: facingMode } : { ideal: facingMode };
     return { video, audio: false };
   }
@@ -309,18 +321,158 @@
       unwrap(results?.poseLandmarks).some((point) => visiblePoint(point) && (!finite(point.visibility) || point.visibility >= 0.1)) ||
       unwrap(results?.faceLandmarks).some(visiblePoint);
   }
-  function mergeHandResults(_baseResults, handResults) {
+  function handCenterDistance(first, second) {
+    const a = unwrap(first),
+      b = unwrap(second);
+    let total = 0,
+      count = 0;
+    for (let index = 0; index < Math.min(HAND_POINTS, a.length, b.length); index++) {
+      if (!visiblePoint(a[index]) || !visiblePoint(b[index])) continue;
+      const dx = a[index].x - b[index].x;
+      const dy = a[index].y - b[index].y;
+      const dz =
+        (finite(a[index].z) ? a[index].z : 0) -
+        (finite(b[index].z) ? b[index].z : 0);
+      const distance = Math.hypot(dx, dy, dz * 0.35);
+      total += distance;
+      count++;
+    }
+    if (count < 12) return Infinity;
+    return total / count;
+  }
+  function areDuplicateHands(first, second) {
+    const distance = handCenterDistance(first, second);
+    if (distance < 0.025) return true;
+    if (distance >= 0.055) return false;
+    const firstWrist = unwrap(first)[0];
+    const secondWrist = unwrap(second)[0];
+    if (!visiblePoint(firstWrist) || !visiblePoint(secondWrist)) return false;
+    return Math.hypot(
+      firstWrist.x - secondWrist.x,
+      firstWrist.y - secondWrist.y,
+    ) < 0.055;
+  }
+  function mergeHandResults(_baseResults, handResults, slotHistory = null) {
     const results = handResults || {};
     const landmarks = results.landmarks || results.multiHandLandmarks || [];
-    const handedness = results.handedness || results.multiHandedness || [];
-    let left = [], right = [];
+    const handedness =
+      results.handednesses?.length
+        ? results.handednesses
+        : results.handedness?.length
+          ? results.handedness
+          : results.multiHandedness || [];
+    const detections = [];
     for (let index = 0; index < landmarks.length; index++) {
-      const classification = handedness[index]?.[0] || handedness[index]?.classification?.[0] || handedness[index] || {};
-      const label = String(classification.categoryName || classification.label || "").toLowerCase();
-      const slot = label.includes("left") ? "right" : label.includes("right") ? "left" : !left.length ? "right" : "left";
-      if (slot === "left" && !left.length) left = landmarks[index];
-      else if (slot === "right" && !right.length) right = landmarks[index];
+      const handClassifications = handedness[index];
+      const classification = Array.isArray(handClassifications)
+        ? handClassifications[0] || {}
+        : handClassifications?.classification?.[0] || handClassifications || {};
+      const label = String(
+        classification.categoryName ||
+          classification.displayName ||
+          classification.label ||
+          "",
+      ).toLowerCase();
+      const reportedSlot = label.includes("left")
+        ? "left"
+        : label.includes("right")
+          ? "right"
+          : null;
+      const reportedScore = Number(classification.score);
+      const score = Number.isFinite(reportedScore)
+        ? reportedScore
+        : reportedSlot
+          ? 1
+          : 0;
+      const points = unwrap(landmarks[index]).slice(0, HAND_POINTS);
+      if (!hasUsableHand(points)) continue;
+      const detection = {
+        points,
+        reportedSlot,
+        score,
+        validPoints: handPointCount(points),
+        quality: score * 100 + handPointCount(points),
+      };
+      const duplicateIndex = detections.findIndex((existing) =>
+        areDuplicateHands(existing.points, points),
+      );
+      if (duplicateIndex < 0) detections.push(detection);
+      else if (detection.quality > detections[duplicateIndex].quality)
+        detections[duplicateIndex] = detection;
     }
+    const slots = { left: [], right: [] };
+    const slotDetections = { left: null, right: null };
+    const assigned = new Set();
+    const assignedDetections = new Set();
+    const now = performance.now();
+    const memoryAgeMs = 1200;
+    const distanceToMemory = (detection, memory) => {
+      const wrist = detection.points[0];
+      if (
+        !memory ||
+        now - memory.at > memoryAgeMs ||
+        !visiblePoint(wrist)
+      )
+        return Infinity;
+      return Math.hypot(wrist.x - memory.x, wrist.y - memory.y);
+    };
+    const nearestMemory = (detection) => {
+      const candidates = ["left", "right"]
+        .filter((slot) => !assigned.has(slot))
+        .map((slot) => ({ slot, distance: distanceToMemory(detection, slotHistory?.[slot]) }))
+        .sort((a, b) => a.distance - b.distance);
+      return candidates[0]?.distance <= 0.18 ? candidates[0].slot : null;
+    };
+    const assign = (detection, preferredSlot = null) => {
+      if (
+        Object.values(slotDetections).some(
+          (existing) =>
+            existing && areDuplicateHands(existing.points, detection.points),
+        )
+      ) {
+        assignedDetections.add(detection);
+        return;
+      }
+      let slot = preferredSlot;
+      const previous = nearestMemory(detection);
+      if (
+        previous &&
+        previous !== slot &&
+        detection.score < 0.88
+      )
+        slot = previous;
+      if (!slot || assigned.has(slot)) slot = previous;
+      if (!slot || assigned.has(slot)) {
+        const wristX = detection.points[0]?.x ?? 0.5;
+        // The raw camera frame puts the signer's right hand on image-left.
+        slot = wristX < 0.5 ? "right" : "left";
+        if (assigned.has(slot)) slot = slot === "left" ? "right" : "left";
+      }
+      if (assigned.has(slot)) {
+        assignedDetections.add(detection);
+        return;
+      }
+      slots[slot] = detection.points;
+      slotDetections[slot] = detection;
+      assigned.add(slot);
+      assignedDetections.add(detection);
+      if (slotHistory && visiblePoint(detection.points[0])) {
+        slotHistory[slot] = {
+          x: detection.points[0].x,
+          y: detection.points[0].y,
+          at: now,
+        };
+      }
+    };
+    for (const detection of detections
+      .filter((item) => item.reportedSlot)
+      .sort((a, b) => b.score - a.score))
+      assign(detection, detection.reportedSlot);
+    for (const detection of detections.filter(
+      (item) => !assignedDetections.has(item),
+    ))
+      assign(detection);
+    const [left, right] = [slots.left, slots.right];
     return { leftHandLandmarks: left, rightHandLandmarks: right, poseLandmarks: [], faceLandmarks: [], signarHandSource: "MediaPipe Tasks Vision HandLandmarker", signarFacePresent: false, signarPosePresent: false };
   }
   function mergeHolisticResults(results) {
@@ -415,19 +567,45 @@
     if (sourceVersion === LEGACY_456_VERSION) return migrateLegacy456Frame(frame);
     throw new Error("Unsupported feature schema: " + String(sourceVersion));
   }
-  function createTrackingState() {
-    return { dimensionIndex: CONFIG.tracking.dimensions.indexOf(CONFIG.tracking.initialDimension), slowFrames: 0, fastFrames: 0, processIntervalMs: 1000 / CONFIG.tracking.adaptation.fpsFast };
+  function createTrackingState(profile = getDeviceProfile()) {
+    const initialDimension = profile.mobile ? 480 : CONFIG.tracking.initialDimension;
+    const maximumDimension = profile.lowPower ? 480 : profile.mobile ? 640 : 720;
+    return {
+      mobile: profile.mobile,
+      lowPower: profile.lowPower,
+      minDimensionIndex: profile.mobile ? 0 : 1,
+      maxDimensionIndex: CONFIG.tracking.dimensions.indexOf(maximumDimension),
+      dimensionIndex: CONFIG.tracking.dimensions.indexOf(initialDimension),
+      slowFrames: 0,
+      fastFrames: 0,
+      processIntervalMs: profile.mobile
+        ? profile.lowPower
+          ? 1000 / 15
+          : 1000 / 20
+        : 1000 / CONFIG.tracking.adaptation.fpsFast,
+    };
   }
   function adaptTrackingState(state, elapsed) {
     const options = CONFIG.tracking.adaptation;
-    if (elapsed > options.slowFrameMs) {
+    const slowFrameMs = state.mobile ? 45 : options.slowFrameMs;
+    const fastFrameMs = state.mobile ? 30 : options.fastFrameMs;
+    const fastFramesRequired = state.mobile ? 60 : options.fastFrames;
+    if (elapsed > slowFrameMs) {
       state.slowFrames++; state.fastFrames = 0;
-      if (state.slowFrames >= options.slowFrames) { state.dimensionIndex = Math.max(0, state.dimensionIndex - 1); state.slowFrames = 0; }
-    } else if (elapsed < options.fastFrameMs) {
+      if (state.slowFrames >= options.slowFrames) { state.dimensionIndex = Math.max(state.minDimensionIndex, state.dimensionIndex - 1); state.slowFrames = 0; }
+    } else if (elapsed < fastFrameMs) {
       state.fastFrames++; state.slowFrames = 0;
-      if (state.fastFrames >= options.fastFrames) { state.dimensionIndex = Math.min(CONFIG.tracking.dimensions.length - 1, state.dimensionIndex + 1); state.fastFrames = 0; }
+      if (state.fastFrames >= fastFramesRequired) { state.dimensionIndex = Math.min(state.maxDimensionIndex, state.dimensionIndex + 1); state.fastFrames = 0; }
     } else { state.slowFrames = 0; state.fastFrames = 0; }
-    const fps = elapsed > options.intervalSlowMs ? options.fpsSlow : elapsed > options.intervalMediumMs ? options.fpsMedium : options.fpsFast;
+    const fps = state.mobile
+      ? elapsed > 70
+        ? state.lowPower ? 10 : 12
+        : elapsed > 50
+          ? state.lowPower ? 12 : 15
+          : elapsed > 35
+            ? state.lowPower ? 15 : 18
+            : state.lowPower ? 18 : 22
+      : elapsed > options.intervalSlowMs ? options.fpsSlow : elapsed > options.intervalMediumMs ? options.fpsMedium : options.fpsFast;
     state.processIntervalMs = 1000 / fps;
     return state;
   }
@@ -507,6 +685,7 @@
     config: CONFIG,
     schemas: SCHEMAS,
     getSchema,
+    getDeviceProfile,
     cameraConstraints,
     createTrackingState,
     adaptTrackingState,

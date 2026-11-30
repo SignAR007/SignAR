@@ -35,6 +35,18 @@
   --success-text: #3e6349;
   --output-bg: rgba(251, 250, 246, 0.72);
   --output-text: #4b6176;
+  --camera-placeholder-bg:
+    radial-gradient(ellipse at 50% 43%, rgba(40, 106, 165, 0.1), transparent 48%),
+    linear-gradient(145deg, #f8fbfe, #e3edf5);
+  --camera-placeholder-card-bg: rgba(255, 255, 255, 0.78);
+  --camera-placeholder-card-border: rgba(40, 83, 117, 0.16);
+  --camera-placeholder-shadow: 0 18px 48px rgba(23, 43, 66, 0.1);
+  --camera-placeholder-icon-bg: rgba(40, 106, 165, 0.09);
+  --camera-placeholder-icon-border: rgba(40, 106, 165, 0.22);
+  --camera-placeholder-icon-ink: var(--accent-dark);
+  --camera-placeholder-kicker: var(--accent-dark);
+  --camera-placeholder-heading: var(--ink);
+  --camera-placeholder-muted: var(--muted);
   --info-text: #4f6479;
   --overlay-border: rgba(220, 232, 242, 0.38);
   --overlay-bg: rgba(23, 43, 66, 0.9);
@@ -84,6 +96,18 @@
   --success-text: #9ccdb5;
   --output-bg: #12263b;
   --output-text: #c4d4e2;
+  --camera-placeholder-bg:
+    radial-gradient(ellipse at 50% 43%, rgba(76, 149, 210, 0.14), transparent 48%),
+    linear-gradient(145deg, #102539, #071523);
+  --camera-placeholder-card-bg: rgba(10, 27, 43, 0.64);
+  --camera-placeholder-card-border: rgba(171, 201, 225, 0.16);
+  --camera-placeholder-shadow: 0 18px 48px rgba(0, 0, 0, 0.2);
+  --camera-placeholder-icon-bg: rgba(73, 142, 194, 0.13);
+  --camera-placeholder-icon-border: rgba(133, 190, 231, 0.26);
+  --camera-placeholder-icon-ink: #a9d8f8;
+  --camera-placeholder-kicker: #9bc8e8;
+  --camera-placeholder-heading: var(--stage-heading);
+  --camera-placeholder-muted: var(--stage-muted);
   --info-text: #bdcedd;
   --overlay-border: rgba(220, 232, 242, 0.28);
   --overlay-bg: rgba(7, 21, 35, 0.94);
@@ -456,10 +480,8 @@ video.mirror {
   display: grid;
   place-items: center;
   padding: clamp(16px, 4vw, 32px);
-  background:
-    radial-gradient(ellipse at 50% 43%, rgba(76, 149, 210, 0.14), transparent 48%),
-    linear-gradient(145deg, rgba(16, 37, 57, 0.96), rgba(7, 21, 35, 0.98));
-  color: var(--stage-text);
+  background: var(--camera-placeholder-bg);
+  color: var(--camera-placeholder-muted);
   text-align: center;
 }
 .camera-stage.camera-live .camera-placeholder {
@@ -470,10 +492,10 @@ video.mirror {
   justify-items: center;
   width: min(100%, 400px);
   padding: clamp(20px, 4vw, 30px);
-  border: 1px solid rgba(171, 201, 225, 0.16);
+  border: 1px solid var(--camera-placeholder-card-border);
   border-radius: 18px;
-  background: rgba(10, 27, 43, 0.64);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.2);
+  background: var(--camera-placeholder-card-bg);
+  box-shadow: var(--camera-placeholder-shadow);
 }
 .camera-placeholder-icon {
   display: grid;
@@ -481,10 +503,10 @@ video.mirror {
   height: 58px;
   margin-bottom: 17px;
   place-items: center;
-  border: 1px solid rgba(133, 190, 231, 0.26);
+  border: 1px solid var(--camera-placeholder-icon-border);
   border-radius: 18px;
-  background: rgba(73, 142, 194, 0.13);
-  color: #a9d8f8;
+  background: var(--camera-placeholder-icon-bg);
+  color: var(--camera-placeholder-icon-ink);
 }
 .camera-placeholder-icon svg {
   width: 30px;
@@ -492,20 +514,20 @@ video.mirror {
 }
 .camera-placeholder-kicker {
   margin-bottom: 8px;
-  color: #9bc8e8;
+  color: var(--camera-placeholder-kicker);
   font-size: 0.62rem;
   font-weight: 700;
   letter-spacing: 0.16em;
 }
 .camera-placeholder h3 {
   margin: 0 0 9px;
-  color: var(--stage-heading);
+  color: var(--camera-placeholder-heading);
   font: 400 clamp(1.25rem, 2.5vw, 1.65rem)/1.2 var(--serif);
 }
 .camera-placeholder p {
   max-width: 330px;
   margin: 0;
-  color: var(--stage-muted);
+  color: var(--camera-placeholder-muted);
   font-size: 0.78rem;
   line-height: 1.6;
 }

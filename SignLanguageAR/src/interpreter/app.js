@@ -71,12 +71,17 @@
   const PREDICTION_HISTORY = window.SignARPredictionHistory;
   const STREAM_SEGMENTER = window.SignARStreamSegmenter;
   const TENSORFLOW_BASES = PIPELINE.config.assets.tensorflow;
+  const DEVICE_PROFILE = PIPELINE.getDeviceProfile();
   let activeSchema = PIPELINE.getSchema(PIPELINE.config.features.version),
     SEQUENCE_LENGTH = activeSchema.sequenceLength,
     FEATURE_DIMENSION = activeSchema.dimension;
   const FEATURE_SAMPLE_INTERVAL_MS =
       1000 / PIPELINE.config.sequence.samplingFps,
-    INFERENCE_INTERVAL_MS = PIPELINE.config.sequence.inferenceIntervalMs,
+    INFERENCE_INTERVAL_MS = DEVICE_PROFILE.mobile
+      ? DEVICE_PROFILE.lowPower
+        ? 125
+        : 90
+      : PIPELINE.config.sequence.inferenceIntervalMs,
     MINIMUM_BUFFER_FRAMES = PIPELINE.config.sequence.minimumInferenceFrames;
   let MAX_FEATURE_FRAMES = activeSchema.windowFrames;
   let minimumConfidencePercent =
@@ -89,7 +94,13 @@
   const EXTERNAL_SCRIPT_TIMEOUT_MS = 12000;
   const DEBUG_TELEMETRY =
     new URLSearchParams(window.location.search).get("debug") === "1";
-  const trackingState = PIPELINE.createTrackingState();
+  const trackingState = PIPELINE.createTrackingState(DEVICE_PROFILE);
+  const LANDMARK_RENDER_INTERVAL_MS = DEVICE_PROFILE.mobile
+    ? DEVICE_PROFILE.lowPower
+      ? 125
+      : 90
+    : 0;
+  let lastLandmarkRenderAt = 0;
   const tracker = window.SignARTracker.create({
     onWarning: (message, error) => console.warn(message, error),
   });
@@ -497,6 +508,9 @@
   }
   function drawTrackerLandmarks(r) {
     if (!landmarksVisible) return;
+    const now = performance.now();
+    if (now - lastLandmarkRenderAt < LANDMARK_RENDER_INTERVAL_MS) return;
+    lastLandmarkRenderAt = now;
     const width = video.videoWidth,
       height = video.videoHeight;
     if (!width || !height) return;
@@ -742,7 +756,15 @@
   async function benchmarkTensorFlowBackends(modelUrl, config, schema) {
     const tf = window.tf;
     const results = [];
-    for (const backend of ["webgpu", "webgl", "wasm", "cpu"]) {
+    const backends = DEVICE_PROFILE.mobile
+      ? DEVICE_PROFILE.lowPower
+        ? ["webgl", "wasm", "cpu"]
+        : navigator.gpu
+          ? ["webgpu", "webgl", "wasm"]
+          : ["webgl", "wasm", "cpu"]
+      : ["webgpu", "webgl", "wasm", "cpu"];
+    const benchmarkRuns = DEVICE_PROFILE.mobile ? 2 : 6;
+    for (const backend of backends) {
       let candidateModel = null;
       try {
         if (backend === "webgpu") await loadTensorFlowWebGpuBackend();
@@ -753,7 +775,7 @@
         candidateModel = await tf.loadLayersModel(modelUrl);
         validateModelShape(candidateModel, config, schema);
         const times = [];
-        for (let run = 0; run < 6; run++) {
+        for (let run = 0; run < benchmarkRuns; run++) {
           const input = tf.zeros(PIPELINE.sequenceTensorShape(1, schema));
           const started = performance.now();
           let output = null;

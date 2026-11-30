@@ -1,14 +1,36 @@
-/* Pinned MediaPipe Tasks Vision HolisticLandmarker lifecycle shared by collector and decoder. */
+/* Pinned MediaPipe Tasks Vision HandLandmarker lifecycle shared by collector and decoder. */
 (() => {
   "use strict";
   const PIPELINE = window.SignARPipeline;
-  const TIMEOUT_MS = 12000;
+  const INITIALIZATION_TIMEOUT_MS = 90000;
+  const ASSET_TIMEOUT_MS = 15000;
+
+  function withTimeout(promise, timeoutMs, description) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = window.setTimeout(
+          () =>
+            reject(
+              new Error(
+                description + " timed out after " +
+                  Math.round(timeoutMs / 1000) + " seconds.",
+              ),
+            ),
+          timeoutMs,
+        );
+      }),
+    ]).finally(() => window.clearTimeout(timer));
+  }
 
   function createTracker({ onWarning = () => {} } = {}) {
     let closed = false;
     let frameProcessing = false;
     let initializationPromise = null;
+    let initializationStage = "MediaPipe Tasks Vision module";
     let landmarker = null;
+    const handSlotHistory = { left: null, right: null };
     let frameCount = 0;
     let averageFrameMs = 0;
     let lastFrameAt = 0;
@@ -19,7 +41,12 @@
       const failures = [];
       for (const source of PIPELINE.config.assets.tasksVision) {
         try {
-          return await import(source);
+          initializationStage = "MediaPipe Tasks Vision module from " + source;
+          return await withTimeout(
+            import(source),
+            ASSET_TIMEOUT_MS,
+            "Loading " + source,
+          );
         } catch (error) {
           failures.push(`${source}: ${error.message}`);
         }
@@ -38,34 +65,40 @@
           let lastError = null;
           for (const wasmUrl of PIPELINE.config.assets.handWasm) {
             try {
-              const files =
-                await vision.FilesetResolver.forVisionTasks(wasmUrl);
+              initializationStage = "MediaPipe WebAssembly runtime from " + wasmUrl;
+              const files = await withTimeout(
+                vision.FilesetResolver.forVisionTasks(wasmUrl),
+                ASSET_TIMEOUT_MS,
+                "Loading MediaPipe WebAssembly from " + wasmUrl,
+              );
               try {
-                landmarker = await vision.HolisticLandmarker.createFromOptions(
+                initializationStage = "HandLandmarker model on GPU";
+                landmarker = await vision.HandLandmarker.createFromOptions(
                   files,
                   {
                     baseOptions: {
-                      modelAssetPath: PIPELINE.config.assets.holisticModel,
+                      modelAssetPath: PIPELINE.config.assets.handModel,
                       delegate: "GPU",
                     },
                     runningMode: "VIDEO",
-                    ...PIPELINE.config.tracking.holisticOptions,
+                    ...PIPELINE.config.tracking.handOptions,
                   },
                 );
               } catch (gpuError) {
                 onWarning(
-                  "GPU holistic tracking could not initialize; trying CPU.",
+                  "GPU hand tracking could not initialize; trying CPU.",
                   gpuError,
                 );
-                landmarker = await vision.HolisticLandmarker.createFromOptions(
+                initializationStage = "HandLandmarker model on CPU";
+                landmarker = await vision.HandLandmarker.createFromOptions(
                   files,
                   {
                     baseOptions: {
-                      modelAssetPath: PIPELINE.config.assets.holisticModel,
+                      modelAssetPath: PIPELINE.config.assets.handModel,
                       delegate: "CPU",
                     },
                     runningMode: "VIDEO",
-                    ...PIPELINE.config.tracking.holisticOptions,
+                    ...PIPELINE.config.tracking.handOptions,
                   },
                 );
               }
@@ -75,32 +108,43 @@
             }
           }
           throw new Error(
-            `Could not initialize MediaPipe holistic tracking: ${lastError?.message || "all pinned WASM sources failed"}`,
+            `Could not initialize MediaPipe hand tracking: ${lastError?.message || "all pinned WASM sources failed"}`,
           );
         })();
       }
+      let timedOut = false;
+      let timeoutId;
       try {
         return await Promise.race([
           initializationPromise,
-          new Promise((_, reject) =>
-            setTimeout(
-              () =>
-                reject(
-                  new Error(
-                    "MediaPipe holistic tracking initialization timed out.",
-                  ),
+          new Promise((_, reject) => {
+            timeoutId = window.setTimeout(() => {
+              timedOut = true;
+              reject(
+                new Error(
+                  "MediaPipe hand tracking initialization timed out after " +
+                    Math.round(INITIALIZATION_TIMEOUT_MS / 1000) +
+                    " seconds while loading " +
+                    initializationStage +
+                    ". Check the network requests to jsDelivr, unpkg, and storage.googleapis.com.",
                 ),
-              TIMEOUT_MS,
-            ),
-          ),
+              );
+            }, INITIALIZATION_TIMEOUT_MS);
+          }),
         ]);
       } catch (error) {
-        initializationPromise = null;
+        // Keep a still-running initialization so another click does not start a
+        // second model download. Clear it only after the actual initialization fails.
+        if (!timedOut) initializationPromise = null;
         throw error;
+      } finally {
+        window.clearTimeout(timeoutId);
       }
     }
 
     async function openCamera(facingMode = "environment") {
+      handSlotHistory.left = null;
+      handSlotHistory.right = null;
       const attempts = [
         PIPELINE.cameraConstraints(facingMode),
         PIPELINE.cameraConstraints(facingMode, false),
@@ -126,7 +170,7 @@
       if (closed) throw new Error("The tracker has been closed.");
       if (frameProcessing) {
         const error = new Error(
-          "The holistic tracker can process only one frame at a time.",
+          "The hand tracker can process only one frame at a time.",
         );
         error.name = "InvalidStateError";
         throw error;
@@ -139,7 +183,11 @@
         const timestamp = Math.max(elapsedVideoMs, lastVideoTimestamp + 0.001);
         lastVideoTimestamp = timestamp;
         const result = detector.detectForVideo(image, timestamp);
-        const merged = PIPELINE.mergeHolisticResults(result);
+        const merged = PIPELINE.mergeHandResults(
+          null,
+          result,
+          handSlotHistory,
+        );
         const elapsed = performance.now() - started;
         frameCount++;
         averageFrameMs = averageFrameMs
@@ -148,7 +196,7 @@
         lastFrameAt = performance.now();
         return {
           ...merged,
-          signarHandSource: "MediaPipe Tasks Vision HolisticLandmarker (GPU/CPU)",
+          signarHandSource: "MediaPipe Tasks Vision HandLandmarker (GPU/CPU)",
           signarLandmarkMs: elapsed,
           signarHandSlots: {
             left: PIPELINE.hasUsableHand(merged.leftHandLandmarks),
@@ -170,7 +218,7 @@
       try {
         active?.close?.();
       } catch (error) {
-        onWarning("Could not close MediaPipe holistic tracker.", error);
+        onWarning("Could not close MediaPipe hand tracker.", error);
       }
     }
 
