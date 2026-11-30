@@ -16,4 +16,4 @@ The Cloudflare Workers Free plan has daily request and D1 usage limits. The Work
 
 ## Local development
 
-Run `npm run feedback:migrate:local`, then start the Worker with `npm run feedback:dev`. Serve the app at `http://localhost:8123`; the local feedback config points to `http://localhost:8787`. Local D1 state is stored under `.wrangler/` and is ignored by Git.
+Serve the app at `http://localhost:8123` to use the shared online feedback API, matching the deployed app. Feedback submitted offline is cached in the browser and queued until the connection returns. To test against an isolated local Worker and D1 database instead, run `npm run feedback:migrate:local`, start the Worker with `npm run feedback:dev`, and open `http://localhost:8123/?feedbackApi=local`. Local D1 state is stored under `.wrangler/` and is ignored by Git; entries in that test database are separate from the online board.

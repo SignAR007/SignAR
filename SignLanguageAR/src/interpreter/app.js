@@ -63,9 +63,13 @@
     importFeedbackBtn = $("importFeedbackBtn"),
     feedbackImportFile = $("feedbackImportFile");
   const FEEDBACK_STORAGE_KEY = "signar-feedback-v1";
+  const FEEDBACK_CACHE_KEY = "signar-feedback-cache-v1";
+  const FEEDBACK_LOCAL_LIMIT = 500;
   const FEEDBACK_API_URL =
     window.SignARFeedbackConfig?.apiUrl?.replace(/\/+$/, "") || "";
   let sharedFeedbackEntries = [];
+  let feedbackSyncPromise = null;
+  let feedbackSyncAgain = false;
 
   const PIPELINE = window.SignARPipeline;
   const PREDICTION_HISTORY = window.SignARPredictionHistory;
@@ -1778,11 +1782,9 @@
       if (btn.dataset.target === "feedbackSection") void syncFeedback();
     }),
   );
-  function readFeedback() {
+  function readStoredFeedback(key) {
     try {
-      const entries = JSON.parse(
-        localStorage.getItem(FEEDBACK_STORAGE_KEY) || "[]",
-      );
+      const entries = JSON.parse(localStorage.getItem(key) || "[]");
       return Array.isArray(entries)
         ? entries.filter(
             (entry) =>
@@ -1795,14 +1797,47 @@
       return [];
     }
   }
+  function readFeedback() {
+    return readStoredFeedback(FEEDBACK_STORAGE_KEY);
+  }
+  function readCachedFeedback() {
+    return readStoredFeedback(FEEDBACK_CACHE_KEY);
+  }
+  function storeFeedback(key, entries) {
+    const normalized = mergeFeedback(entries).slice(0, FEEDBACK_LOCAL_LIMIT);
+    try {
+      if (!normalized.length) {
+        localStorage.removeItem(key);
+        return true;
+      }
+      const serialized = JSON.stringify(normalized);
+      if (localStorage.getItem(key) !== serialized)
+        localStorage.setItem(key, serialized);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   function storePendingFeedback(entries) {
-    localStorage.setItem(
-      FEEDBACK_STORAGE_KEY,
-      JSON.stringify(mergeFeedback(entries).slice(0, 50)),
-    );
+    return storeFeedback(FEEDBACK_STORAGE_KEY, entries);
+  }
+  function storeCachedFeedback(entries) {
+    return storeFeedback(FEEDBACK_CACHE_KEY, entries);
+  }
+  function feedbackWithIds(entries) {
+    return mergeFeedback(entries).map((entry) => ({
+      ...entry,
+      id:
+        typeof entry.id === "string" &&
+        /^[A-Za-z0-9._:-]{1,128}$/.test(entry.id)
+          ? entry.id
+          : globalThis.crypto?.randomUUID?.() ||
+            `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    }));
   }
   function feedbackIdentity(entry) {
-    return typeof entry.id === "string" && entry.id
+    return typeof entry.id === "string" &&
+      /^[A-Za-z0-9._:-]{1,128}$/.test(entry.id)
       ? `id:${entry.id}`
       : `legacy:${JSON.stringify([
           entry.alias || "",
@@ -1854,30 +1889,23 @@
     feedbackEmpty.hidden = entries.length > 0;
     exportFeedbackBtn.disabled = entries.length === 0;
   }
-  async function syncFeedback(newEntries = []) {
-    const pendingEntries = mergeFeedback([...readFeedback(), ...newEntries]).map(
-      (entry) => ({
-        ...entry,
-        id:
-          typeof entry.id === "string" && entry.id
-            ? entry.id
-            : globalThis.crypto?.randomUUID?.() ||
-              `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      }),
-    );
-    if (pendingEntries.length) {
-      try {
-        storePendingFeedback(pendingEntries);
-      } catch {}
+  async function syncFeedbackOnce() {
+    const pendingEntries = feedbackWithIds(readFeedback());
+    if (pendingEntries.length) storePendingFeedback(pendingEntries);
+    sharedFeedbackEntries = mergeFeedback([
+      ...sharedFeedbackEntries,
+      ...readCachedFeedback(),
+      ...pendingEntries,
+    ]);
+    if (navigator.onLine === false) {
+      feedbackStatus.textContent =
+        "Offline. Feedback is saved on this device and will sync when online.";
+      renderFeedback();
+      return;
     }
     if (!FEEDBACK_API_URL) {
-      sharedFeedbackEntries = mergeFeedback([
-        ...sharedFeedbackEntries,
-        ...pendingEntries,
-      ]);
-      feedbackStatus.textContent = pendingEntries.length
-        ? "Shared sync is not configured. Feedback is queued on this device."
-        : "Shared feedback is not configured yet.";
+      feedbackStatus.textContent =
+        "Shared feedback is not configured. Saved feedback stays on this device.";
       renderFeedback();
       return;
     }
@@ -1903,23 +1931,64 @@
       const payload = await response.json();
       if (!Array.isArray(payload.entries))
         throw new Error("The feedback response was invalid.");
-      sharedFeedbackEntries = mergeFeedback(payload.entries);
-      try {
-        localStorage.removeItem(FEEDBACK_STORAGE_KEY);
-      } catch {}
-      feedbackStatus.textContent = newEntries.length
-        ? "Feedback submitted and shared across devices."
-        : `Shared feedback synced (${sharedFeedbackEntries.length} entries).`;
+      const syncedIds = new Set(pendingEntries.map(feedbackIdentity));
+      const remainingPending = feedbackWithIds(readFeedback()).filter(
+        (entry) => !syncedIds.has(feedbackIdentity(entry)),
+      );
+      sharedFeedbackEntries = mergeFeedback([
+        ...payload.entries,
+        ...readCachedFeedback(),
+        ...pendingEntries,
+        ...remainingPending,
+      ]);
+      storeCachedFeedback(sharedFeedbackEntries);
+      storePendingFeedback(remainingPending);
+      feedbackStatus.textContent = remainingPending.length
+        ? "Feedback synced online. New feedback is still queued for sync."
+        : pendingEntries.length
+          ? "Feedback synced online and shared across devices."
+          : `Shared feedback synced (${sharedFeedbackEntries.length} entries).`;
       renderFeedback();
     } catch {
       sharedFeedbackEntries = mergeFeedback([
         ...sharedFeedbackEntries,
+        ...readCachedFeedback(),
+        ...readFeedback(),
         ...pendingEntries,
       ]);
-      feedbackStatus.textContent = pendingEntries.length
-        ? "Shared service unavailable. Feedback is queued on this device."
-        : "Could not load shared feedback. Check your connection.";
+      feedbackStatus.textContent =
+        navigator.onLine === false
+          ? "Offline. Feedback is saved on this device and will sync when online."
+          : "Could not sync shared feedback. Saved feedback will retry when the connection is available.";
       renderFeedback();
+    }
+  }
+  async function syncFeedback(newEntries = []) {
+    if (newEntries.length) {
+      const additions = feedbackWithIds(newEntries);
+      storePendingFeedback([...readFeedback(), ...additions]);
+      sharedFeedbackEntries = mergeFeedback([
+        ...sharedFeedbackEntries,
+        ...readCachedFeedback(),
+        ...readFeedback(),
+        ...additions,
+      ]);
+      renderFeedback();
+    }
+    if (feedbackSyncPromise) {
+      feedbackSyncAgain = true;
+      return feedbackSyncPromise;
+    }
+    feedbackSyncPromise = (async () => {
+      do {
+        feedbackSyncAgain = false;
+        await syncFeedbackOnce();
+      } while (feedbackSyncAgain);
+    })();
+    try {
+      await feedbackSyncPromise;
+    } finally {
+      feedbackSyncPromise = null;
     }
   }
   feedbackForm.addEventListener("submit", async (event) => {
@@ -1937,15 +2006,13 @@
       message,
       createdAt: new Date().toISOString(),
     };
-    try {
-      storePendingFeedback([entry, ...readFeedback()]);
-    } catch {}
     feedbackForm.reset();
     await syncFeedback([entry]);
   });
   exportFeedbackBtn.addEventListener("click", () => {
     const entries = mergeFeedback([
       ...sharedFeedbackEntries,
+      ...readCachedFeedback(),
       ...readFeedback(),
     ]);
     if (!entries.length) return;
@@ -2017,7 +2084,39 @@
       feedbackImportFile.value = "";
     }
   });
+  sharedFeedbackEntries = mergeFeedback([
+    ...readCachedFeedback(),
+    ...readFeedback(),
+  ]);
+  feedbackStatus.textContent =
+    navigator.onLine === false
+      ? "Offline. Showing feedback saved on this device."
+      : "Showing saved feedback while shared feedback syncs.";
   renderFeedback();
+  window.addEventListener("online", () => {
+    feedbackStatus.textContent = "Connection restored. Syncing saved feedback.";
+    void syncFeedback();
+  });
+  window.addEventListener("offline", () => {
+    feedbackStatus.textContent =
+      "Offline. Feedback is saved on this device and will sync when online.";
+  });
+  window.addEventListener("storage", (event) => {
+    if (
+      event.key !== FEEDBACK_STORAGE_KEY &&
+      event.key !== FEEDBACK_CACHE_KEY &&
+      event.key !== null
+    )
+      return;
+    sharedFeedbackEntries = mergeFeedback([
+      ...sharedFeedbackEntries,
+      ...readCachedFeedback(),
+      ...readFeedback(),
+    ]);
+    renderFeedback();
+    if (event.key === FEEDBACK_STORAGE_KEY && navigator.onLine !== false)
+      void syncFeedback();
+  });
   void syncFeedback();
   window.setInterval(() => {
     const feedbackSection = $("feedbackSection");

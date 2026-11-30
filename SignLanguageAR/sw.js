@@ -1,4 +1,4 @@
-const CACHE = "signar-v48";
+const CACHE = "signar-v49";
 const CORE = [
   "./",
   "./index.html",
