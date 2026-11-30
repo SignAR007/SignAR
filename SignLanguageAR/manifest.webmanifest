@@ -1,7 +1,7 @@
 {
   "name": "SignAR - Filipino Sign Language Recognition",
   "short_name": "SignAR",
-  "description": "Browser-based Filipino Sign Language recognition with live camera feedback and optional speech output.",
+  "description": "Real-time Filipino Sign Language recognition, continuous sign-to-text, AR visualization, and speech.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

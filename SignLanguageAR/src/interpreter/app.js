@@ -9,14 +9,10 @@
   const toggleLandmarksBtn = $("toggleLandmarksBtn");
   const processCanvas = document.createElement("canvas"),
     processCtx = processCanvas.getContext("2d");
-  const personCheckCanvas = document.createElement("canvas"),
-    personCheckCtx = personCheckCanvas.getContext("2d");
   const cameraStage = $("cameraStage"),
-    placeholder = $("cameraPlaceholder"),
     status = $("cameraStatus");
   const liveBadge = $("liveBadge"),
-    trackingBadge = $("trackingBadge"),
-    guide = $("positionGuide");
+    trackingBadge = $("trackingBadge");
   const startBtn = $("startCameraBtn"),
     stopBtn = $("stopCameraBtn"),
     switchBtn = $("switchCameraBtn");
@@ -74,7 +70,6 @@
   const PIPELINE = window.SignARPipeline;
   const PREDICTION_HISTORY = window.SignARPredictionHistory;
   const STREAM_SEGMENTER = window.SignARStreamSegmenter;
-  const FACE_DETECTION_BASES = PIPELINE.config.assets.faceDetection;
   const TENSORFLOW_BASES = PIPELINE.config.assets.tensorflow;
   let activeSchema = PIPELINE.getSchema(PIPELINE.config.features.version),
     SEQUENCE_LENGTH = activeSchema.sequenceLength,
@@ -84,8 +79,6 @@
     INFERENCE_INTERVAL_MS = PIPELINE.config.sequence.inferenceIntervalMs,
     MINIMUM_BUFFER_FRAMES = PIPELINE.config.sequence.minimumInferenceFrames;
   let MAX_FEATURE_FRAMES = activeSchema.windowFrames;
-  const PERSON_CHECK_DIMENSION = PIPELINE.config.tracking.personCheckDimension,
-    PERSON_CHECK_INTERVAL_MS = PIPELINE.config.tracking.personCheckIntervalMs;
   let minimumConfidencePercent =
     PIPELINE.config.recognition.minimumConfidencePercent;
   const MINIMUM_CLASS_RECALL = 0.8;
@@ -104,19 +97,9 @@
     cameraStartGeneration = 0,
     cameraStarting = false,
     trackerReady = false,
-    faceDetection = null,
-    faceDetectionInitPromise = null,
-    faceDetectionBase = FACE_DETECTION_BASES[0],
-    faceDetectionLoadPromise = null,
-    faceDetectionBusy = false,
-    faceDetectionGeneration = 0,
     tensorFlowLoadPromise = null,
     tensorFlowWebGpuBackendPromise = null,
     modelManifestPromise = null,
-    detectedFaceBoxes = [],
-    multiplePeopleDetected = false,
-    singlePersonFrames = 0,
-    lastFaceDetectionAt = -PERSON_CHECK_INTERVAL_MS,
     facingMode = "environment",
     rafId = null,
     processing = false,
@@ -160,14 +143,12 @@
   let recognitionGeneration = 0;
   let lastHandSource = "Waiting for tracker",
     lastSelectedHandSlot = "none",
-    lastFacePresent = false,
-    lastPosePresent = false,
     lastValidHandPoints = 0,
     lastFeatureExportAt = 0,
     lastDebugTelemetryAt = 0;
   let gapResetCount = 0,
     lastGapResetReason = "none",
-    lastPredictionDecision = "Waiting for a holistic model window.";
+    lastPredictionDecision = "Waiting for a model input window.";
   let averageInferenceMs = 0,
     inferenceCount = 0,
     speechTimer = null,
@@ -438,7 +419,7 @@
   function showNoSign(message) {
     const cameraActive = !!stream;
     const activeCameraMessage =
-      message || "No sign detected yet. Keep your hands, face, or upper body in frame.";
+      message || "No sign detected yet. Keep your hands in frame.";
     clearTopKScores();
     detected.textContent = modelReady
       ? "NO SIGN"
@@ -450,7 +431,7 @@
     translation.textContent = modelReady
       ? cameraActive
         ? activeCameraMessage
-        : "Decoder ready. Start the camera and keep your hands, face, or upper body in frame."
+        : "Decoder ready. Start the camera and keep your hands in frame."
       : modelLoading
         ? modelStatus.textContent || "Checking and loading the eligible FSL model."
         : modelStatus.textContent;
@@ -505,24 +486,14 @@
   function updateTrackingStatus(r) {
     const left = r.leftHandLandmarks || [];
     const right = r.rightHandLandmarks || [];
-    const face = !!r.faceLandmarks?.length;
-    const pose = !!r.poseLandmarks?.length;
     const hands =
       Number(PIPELINE.hasUsableHand(left)) +
       Number(PIPELINE.hasUsableHand(right));
-    const text = multiplePeopleDetected
-      ? "MULTI-PERSON · " + detectedFaceBoxes.length + " FACES"
-      : hands
-        ? hands + " HAND" + (hands === 1 ? "" : "S") + (face ? " · FACE" : "") + (pose ? " · BODY" : "")
-        : face || pose
-          ? (face ? "FACE" : "") + (face && pose ? " · " : "") + (pose ? "BODY" : "")
-          : "TRACKING: SEARCHING";
+    const text = hands
+      ? hands + " HAND" + (hands === 1 ? "" : "S")
+      : "TRACKING: SEARCHING";
     if (trackingBadge.textContent !== text) trackingBadge.textContent = text;
-    trackingBadge.classList.toggle(
-      "detected",
-      hands > 0 || face || pose || multiplePeopleDetected,
-    );
-    guide?.classList.toggle("is-hidden", hands > 0 || face || pose || multiplePeopleDetected);
+    trackingBadge.classList.toggle("detected", hands > 0);
   }
   function drawTrackerLandmarks(r) {
     if (!landmarksVisible) return;
@@ -568,10 +539,8 @@
     diagnosticHandSource.textContent = lastHandSource;
     diagnosticFeatureHealth.textContent = lastValidHandPoints
       ? `${lastValidHandPoints}/21 ${lastSelectedHandSlot} hand points`
-      : lastFacePresent || lastPosePresent
-        ? "Face or body cues tracked"
-        : "Searching for hand, face, or body cues";
-    diagnosticFeatureStats.textContent = `left/right hands · face ${lastFacePresent ? "present" : "missing"} · body ${lastPosePresent ? "present" : "missing"}`;
+      : "Searching for hands";
+    diagnosticFeatureStats.textContent = "Hand landmarks only · face/body tracking off";
     updateTemporalDiagnostics();
     renderStreamingPrediction();
     if (performance.now() - lastTimingRenderAt >= 500) {
@@ -1223,8 +1192,8 @@
       label: "",
       handSlot,
       handSource: lastHandSource,
-      facePresent: lastFacePresent,
-      posePresent: lastPosePresent,
+      facePresent: false,
+      posePresent: false,
       features: PIPELINE.selectRecentSequenceWindow(
         segmentFrames,
         SEQUENCE_LENGTH,
@@ -1237,19 +1206,16 @@
   function renderStreamingPrediction() {
     if (!modelReady || !model) {
       showNoSign(
-        "Landmark tracking works; a validated model for the active holistic feature schema is required for sign recognition.",
+        "Hand tracking works; sign recognition needs a validated model for the active feature schema.",
       );
       return;
     }
     const prediction = predictionResult;
-    const multiPersonNote = multiplePeopleDetected
-      ? " Multiple people are in view; decoding continues from the current holistic landmark track."
-      : "";
     if (!prediction || !prediction.best) {
       showNoSign(
         (signerVisible
           ? "Waiting for a stable sign."
-          : "Keep your hands, face, or upper body in frame when ready.") + multiPersonNote,
+          : "Keep your hands in frame when ready."),
       );
       return;
     }
@@ -1266,7 +1232,7 @@
       prediction.best.label.toUpperCase() === NO_SIGN_LABEL
     ) {
       showNoSign(
-        "No sign unit now. A short pause closes the current segment; keep signing to continue the phrase." + multiPersonNote,
+        "No sign unit now. A short pause closes the current segment; keep signing to continue the phrase.",
       );
       return;
     }
@@ -1289,7 +1255,7 @@
       ? segmentActive
         ? `${best.label} is active; the stream closes it at the next stable sign or pause.`
         : `${best.label} is being checked before it joins the continuous phrase.`
-      : `Best match ${best.label}; confidence or top-two margin is below the decode threshold.`) + multiPersonNote;
+      : `Best match ${best.label}; confidence or top-two margin is below the decode threshold.`);
     typePill.textContent = segmentActive
       ? unitName + " · continuous phrase"
       : (signMetadata.motionType === 'dynamic' ? "Dynamic " : "Static ") + unitName.toLowerCase();
@@ -1419,8 +1385,8 @@
             ),
           },
           selectedHandSlot: lastSelectedHandSlot,
-          facePresent: lastFacePresent,
-          posePresent: lastPosePresent,
+          facePresent: false,
+          posePresent: false,
           handSource: lastHandSource,
           top3: predictionResult.ranked
             .slice(0, 3)
@@ -1471,9 +1437,6 @@
     drawTrackerLandmarks(results);
     updateTrackingStatus(results);
     lastHandSource = results.signarHandSource || "unknown";
-    lastFacePresent =
-      detectedFaceBoxes.length > 0 || !!results.faceLandmarks?.length;
-    lastPosePresent = !!results.poseLandmarks?.length;
     const selected = PIPELINE.chooseHand(
       results,
       video.videoWidth || PIPELINE.config.camera.width,
@@ -1514,11 +1477,9 @@
         trackingLossReleased = true;
         updateTemporalDiagnostics();
       }
-      guide?.classList.remove("is-hidden");
       return;
     }
     signerVisible = hasTrackedCue;
-    guide?.classList.toggle("is-hidden", hasTrackedCue);
     const timestamp = now;
     if (previousFeatures === null) finishNoSignPause(timestamp);
     if (previousFeatures && lastFeatureAt) {
@@ -1553,118 +1514,6 @@
     if (modelReady) void runStreamingInference();
   }
 
-  function onFaceDetectionResults(r) {
-    if (faceDetectionGeneration !== cameraStartGeneration) return;
-    detectedFaceBoxes = (r.detections || [])
-      .map((d) => d.boundingBox)
-      .filter(
-        (box) =>
-          box &&
-          Number.isFinite(box.xCenter) &&
-          Number.isFinite(box.yCenter) &&
-          Number.isFinite(box.width) &&
-          Number.isFinite(box.height) &&
-          box.width > 0 &&
-          box.height > 0,
-      );
-    if (detectedFaceBoxes.length >= 2) {
-      multiplePeopleDetected = true;
-      singlePersonFrames = 0;
-    } else {
-      singlePersonFrames++;
-      if (singlePersonFrames >= 3) multiplePeopleDetected = false;
-    }
-  }
-  function checkFaceDetection(image, time, generation) {
-    if (
-      !faceDetection ||
-      faceDetectionBusy ||
-      time - lastFaceDetectionAt < PERSON_CHECK_INTERVAL_MS
-    )
-      return;
-    const detector = faceDetection;
-    faceDetectionBusy = true;
-    faceDetectionGeneration = generation;
-    lastFaceDetectionAt = time;
-    Promise.resolve()
-      .then(() => detector.send({ image }))
-      .catch((error) => {
-        if (generation !== cameraStartGeneration) return;
-        console.error("Multi-person detection failed:", error);
-        faceDetection = null;
-        faceDetectionInitPromise = null;
-        multiplePeopleDetected = false;
-        detectedFaceBoxes = [];
-      })
-      .finally(() => {
-        faceDetectionBusy = false;
-      });
-  }
-  async function loadFaceDetectionLibrary() {
-    if (typeof window.FaceDetection === "function") return;
-    if (!faceDetectionLoadPromise)
-      faceDetectionLoadPromise = (async () => {
-        const failures = [];
-        for (const base of FACE_DETECTION_BASES) {
-          try {
-            await new Promise((resolve, reject) => {
-              const script = document.createElement("script");
-              script.src = base + "/face_detection.js";
-              script.crossOrigin = "anonymous";
-              script.onload = () =>
-                typeof window.FaceDetection === "function"
-                  ? resolve()
-                  : reject(
-                      new Error(
-                        "The script loaded without defining FaceDetection.",
-                      ),
-                    );
-              script.onerror = () =>
-                reject(new Error("The script request failed."));
-              document.head.appendChild(script);
-            });
-            faceDetectionBase = base;
-            return;
-          } catch (error) {
-            failures.push(base + ": " + error.message);
-          }
-        }
-        throw new Error(
-          "Unable to load MediaPipe Face Detection. Check your internet connection or content blocker. " +
-            failures.join(" "),
-        );
-      })();
-    try {
-      await faceDetectionLoadPromise;
-    } catch (error) {
-      faceDetectionLoadPromise = null;
-      throw error;
-    }
-  }
-  async function initOptionalRecognition() {
-    if (faceDetection) return;
-    if (!faceDetectionInitPromise)
-      faceDetectionInitPromise = (async () => {
-        await loadFaceDetectionLibrary();
-        const detector = new window.FaceDetection({
-          locateFile: (file) => faceDetectionBase + "/" + file,
-        });
-        detector.setOptions({
-          ...PIPELINE.config.tracking.faceDetectionOptions,
-        });
-        detector.onResults(onFaceDetectionResults);
-        if (typeof detector.initialize === "function")
-          await tracker.serializeInitialization(() => detector.initialize());
-        faceDetection = detector;
-      })();
-    try {
-      await faceDetectionInitPromise;
-    } catch (error) {
-      faceDetection = null;
-      faceDetectionInitPromise = null;
-      console.error("Multi-person detection unavailable:", error);
-    }
-  }
   function cameraError(e) {
     if (!window.isSecureContext)
       return "Camera access requires HTTPS or localhost.";
@@ -1730,10 +1579,6 @@
       video.srcObject = stream;
       await video.play();
       if (generation !== cameraStartGeneration || !stream) return;
-      multiplePeopleDetected = false;
-      singlePersonFrames = 0;
-      detectedFaceBoxes = [];
-      lastFaceDetectionAt = -PERSON_CHECK_INTERVAL_MS;
       const actual = stream.getVideoTracks()[0]?.getSettings?.().facingMode;
       if (actual) facingMode = actual;
       video.classList.toggle("mirror", facingMode === "user");
@@ -1741,7 +1586,6 @@
       clearTrackerLandmarks();
       video.classList.add("active");
       cameraStage.classList.add("camera-live");
-      placeholder.style.display = "none";
       liveBadge.textContent = "CAMERA ON";
       liveBadge.classList.add("show");
       trackingBadge.classList.add("show");
@@ -1759,7 +1603,6 @@
       lastVideoTime = -1;
       lastFrameAt = 0;
       rafId = requestAnimationFrame((time) => frameLoop(time, generation));
-      void initOptionalRecognition();
       toastMessage(
         modelReady
           ? "Camera ready. Trained decoder loaded."
@@ -1820,25 +1663,6 @@
         const captureStarted = performance.now();
         processCtx.drawImage(video, 0, 0, width, height);
         recordStageTiming("capture", performance.now() - captureStarted);
-        if (
-          faceDetection &&
-          !faceDetectionBusy &&
-          !inferenceBusy &&
-          time - lastFaceDetectionAt >= PERSON_CHECK_INTERVAL_MS
-        ) {
-          const faceScale = Math.min(
-              1,
-              PERSON_CHECK_DIMENSION / Math.max(sourceW, sourceH),
-            ),
-            faceWidth = Math.max(1, Math.round(sourceW * faceScale)),
-            faceHeight = Math.max(1, Math.round(sourceH * faceScale));
-          if (personCheckCanvas.width !== faceWidth)
-            personCheckCanvas.width = faceWidth;
-          if (personCheckCanvas.height !== faceHeight)
-            personCheckCanvas.height = faceHeight;
-          personCheckCtx.drawImage(video, 0, 0, faceWidth, faceHeight);
-          checkFaceDetection(personCheckCanvas, time, generation);
-        }
         if (generation !== cameraStartGeneration) return;
         const results = await tracker.processFrame(processCanvas);
         if (generation === cameraStartGeneration) {
@@ -1892,7 +1716,6 @@
     video.classList.remove("active");
     cameraStage.classList.remove("camera-live");
     clearTrackerLandmarks();
-    placeholder.style.display = "flex";
     liveBadge.textContent = "LIVE TRACKING";
     liveBadge.classList.remove("show");
     trackingBadge.classList.remove("show", "detected");
@@ -1905,7 +1728,6 @@
     lastMetricsAt = 0;
     trackingFps = 0;
     signerVisible = false;
-    guide?.classList.remove("is-hidden");
     updateDiagnostics();
     if (show) {
       cameraStatus("Camera off");
@@ -2264,15 +2086,6 @@
       model.dispose();
       model = null;
       modelReady = false;
-    }
-    if (faceDetection) {
-      try {
-        Promise.resolve(faceDetection.close?.()).catch((error) =>
-          console.warn("Could not close face detector.", error),
-        );
-      } catch (error) {
-        console.warn("Could not close face detector.", error);
-      }
     }
     void tracker
       .close()

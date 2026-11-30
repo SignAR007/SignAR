@@ -3,7 +3,7 @@
   const productionApiUrl = "https://signar-feedback-api.visitorcountapi.workers.dev";
   window.SignARFeedbackConfig = {
     apiUrl: localHosts.includes(window.location.hostname)
-      ? "http://localhost:8787"
+      ? `http://${window.location.hostname}:8787`
       : productionApiUrl,
   };
 })();

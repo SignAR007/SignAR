@@ -27,8 +27,20 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     const themeButton = document.getElementById("themeToggle");
+    const headerTools = document.querySelector(".header-tools");
+    const compactHeaderQuery = window.matchMedia("(max-width: 680px)");
     const toast = document.getElementById("toast");
     let toastTimer;
+
+    if (headerTools) {
+      const syncHeaderTools = () => {
+        headerTools.open = !compactHeaderQuery.matches;
+      };
+      syncHeaderTools();
+      if (compactHeaderQuery.addEventListener)
+        compactHeaderQuery.addEventListener("change", syncHeaderTools);
+      else compactHeaderQuery.addListener(syncHeaderTools);
+    }
 
     if (!themeButton) {
       console.error("SignAR color mode control is missing.");
